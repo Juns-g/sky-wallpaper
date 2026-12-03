@@ -40,9 +40,11 @@ struct StarInstanceGPU {
 final class SkyMetalContext {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
-    let skyPipeline: MTLRenderPipelineState
+    let backdropPipeline: MTLRenderPipelineState
+    let compositePipeline: MTLRenderPipelineState
     let starPipeline: MTLRenderPipelineState
 
+    static let backdropPixelFormat: MTLPixelFormat = .rgb10a2Unorm
     static let shared: SkyMetalContext? = try? SkyMetalContext()
 
     private init() throws {
@@ -55,17 +57,24 @@ final class SkyMetalContext {
 
         let library = try device.makeLibrary(source: SkyShaderSource.metalSource, options: nil)
         guard let skyVert = library.makeFunction(name: "skyVertex"),
-              let skyFrag = library.makeFunction(name: "skyFragment"),
+              let backdropFrag = library.makeFunction(name: "skyBackdropFragment"),
+              let compositeFrag = library.makeFunction(name: "skyCompositeFragment"),
               let starVert = library.makeFunction(name: "starVertex"),
               let starFrag = library.makeFunction(name: "starFragment") else {
             throw NSError(domain: "SkyMetalContext", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to load Metal shader functions."])
         }
 
-        let skyDesc = MTLRenderPipelineDescriptor()
-        skyDesc.vertexFunction = skyVert
-        skyDesc.fragmentFunction = skyFrag
-        skyDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        self.skyPipeline = try device.makeRenderPipelineState(descriptor: skyDesc)
+        let backdropDesc = MTLRenderPipelineDescriptor()
+        backdropDesc.vertexFunction = skyVert
+        backdropDesc.fragmentFunction = backdropFrag
+        backdropDesc.colorAttachments[0].pixelFormat = Self.backdropPixelFormat
+        self.backdropPipeline = try device.makeRenderPipelineState(descriptor: backdropDesc)
+
+        let compositeDesc = MTLRenderPipelineDescriptor()
+        compositeDesc.vertexFunction = skyVert
+        compositeDesc.fragmentFunction = compositeFrag
+        compositeDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        self.compositePipeline = try device.makeRenderPipelineState(descriptor: compositeDesc)
 
         let starDesc = MTLRenderPipelineDescriptor()
         starDesc.vertexFunction = starVert
@@ -182,6 +191,15 @@ final class SkyMetalContext {
         height: Int,
         time: Float
     ) throws -> CGImage {
+        let backdropDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: Self.backdropPixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        backdropDesc.usage = [.renderTarget, .shaderRead]
+        backdropDesc.storageMode = .private
+
         let texDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: width,
@@ -190,15 +208,20 @@ final class SkyMetalContext {
         )
         texDesc.usage = [.renderTarget, .shaderRead]
         texDesc.storageMode = .managed
-        guard let texture = device.makeTexture(descriptor: texDesc) else {
+        guard let backdropTexture = device.makeTexture(descriptor: backdropDesc),
+              let texture = device.makeTexture(descriptor: texDesc) else {
             throw NSError(domain: "SkyMetalContext", code: 3, userInfo: nil)
         }
 
+        let backdropRPD = MTLRenderPassDescriptor()
+        backdropRPD.colorAttachments[0].texture = backdropTexture
+        backdropRPD.colorAttachments[0].loadAction = .dontCare
+        backdropRPD.colorAttachments[0].storeAction = .store
+
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = texture
-        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].loadAction = .dontCare
         rpd.colorAttachments[0].storeAction = .store
-        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         var uniforms = makeUniforms(
             snapshot: snapshot,
@@ -219,12 +242,22 @@ final class SkyMetalContext {
             : []
 
         guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+              let backdropEncoder = cmdBuf.makeRenderCommandEncoder(descriptor: backdropRPD) else {
             throw NSError(domain: "SkyMetalContext", code: 4, userInfo: nil)
         }
 
-        encoder.setRenderPipelineState(skyPipeline)
+        backdropEncoder.setRenderPipelineState(backdropPipeline)
+        backdropEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SkyUniformsGPU>.stride, index: 0)
+        backdropEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        backdropEncoder.endEncoding()
+
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+            throw NSError(domain: "SkyMetalContext", code: 4, userInfo: nil)
+        }
+
+        encoder.setRenderPipelineState(compositePipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SkyUniformsGPU>.stride, index: 0)
+        encoder.setFragmentTexture(backdropTexture, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         if !starGPU.isEmpty,
@@ -326,6 +359,11 @@ final class SkyRenderer: NSObject, MTKViewDelegate {
     private var weather: WeatherState? = nil
     private var starBuffer: MTLBuffer?
     private var starCount: Int = 0
+    private var backdropTexture: MTLTexture?
+    private var backdropDirty: Bool = true
+    private var backdropHasValidContent: Bool = false
+    private var backdropRetryCount: Int = 0
+    private var lastBackdropRenderTime: Float = -1000.0
     private let startTime = CACurrentMediaTime()
 
     init(context: SkyMetalContext, initialSnapshot: SkySnapshot, slice: DisplaySlice) {
@@ -352,6 +390,8 @@ final class SkyRenderer: NSObject, MTKViewDelegate {
         self.starIntensity = starIntensity
         self.slice = slice
         self.weather = weather
+        self.backdropDirty = true
+        self.backdropRetryCount = 0
         rebuildStarBuffer()
     }
 
@@ -393,17 +433,37 @@ final class SkyRenderer: NSObject, MTKViewDelegate {
         // Explicit HiDPI sizing managed by DesktopWindowManager
     }
 
-    func draw(in view: MTKView) {
-        guard let drawable = view.currentDrawable,
-              let rpd = view.currentRenderPassDescriptor,
-              let cmdBuf = context.commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
-            return
+    private func ensureBackdropTexture(width: Int, height: Int) -> MTLTexture? {
+        if let existing = backdropTexture, existing.width == width, existing.height == height {
+            return existing
         }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: SkyMetalContext.backdropPixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        backdropTexture = context.device.makeTexture(descriptor: desc)
+        backdropDirty = true
+        backdropHasValidContent = false
+        backdropRetryCount = 0
+        return backdropTexture
+    }
 
+    func draw(in view: MTKView) {
         let size = view.drawableSize
-        guard size.width > 0 && size.height > 0 else {
-            encoder.endEncoding()
+        guard size.width > 0 && size.height > 0 else { return }
+
+        let targetBackdrop = RenderPacingPolicy.backdropPixelSize(
+            drawableWidth: Int(size.width.rounded()),
+            drawableHeight: Int(size.height.rounded())
+        )
+        guard let backdropTex = ensureBackdropTexture(width: targetBackdrop.width, height: targetBackdrop.height),
+              let drawable = view.currentDrawable,
+              let rpd = view.currentRenderPassDescriptor,
+              let cmdBuf = context.commandQueue.makeCommandBuffer() else {
             return
         }
 
@@ -420,8 +480,36 @@ final class SkyRenderer: NSObject, MTKViewDelegate {
             weather: weather
         )
 
-        encoder.setRenderPipelineState(context.skyPipeline)
+        let needsBackdropPass = backdropDirty || !backdropHasValidContent || RenderPacingPolicy.shouldRefreshAnimatedBackdrop(
+            style: style,
+            weatherCloud: weather?.cloudCover ?? 0.0,
+            sunElevationDegrees: snapshot.solar.elevationDegrees,
+            elapsedSinceLastRender: Double(elapsed - lastBackdropRenderTime)
+        )
+
+        if needsBackdropPass {
+            let backdropRPD = MTLRenderPassDescriptor()
+            backdropRPD.colorAttachments[0].texture = backdropTex
+            backdropRPD.colorAttachments[0].loadAction = .dontCare
+            backdropRPD.colorAttachments[0].storeAction = .store
+
+            guard let backdropEncoder = cmdBuf.makeRenderCommandEncoder(descriptor: backdropRPD) else {
+                return
+            }
+            backdropEncoder.setRenderPipelineState(context.backdropPipeline)
+            backdropEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SkyUniformsGPU>.stride, index: 0)
+            backdropEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            backdropEncoder.endEncoding()
+        }
+
+        rpd.colorAttachments[0].loadAction = .dontCare
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+            return
+        }
+
+        encoder.setRenderPipelineState(context.compositePipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SkyUniformsGPU>.stride, index: 0)
+        encoder.setFragmentTexture(backdropTex, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         if starCount > 0, let starBuf = starBuffer {
@@ -432,7 +520,30 @@ final class SkyRenderer: NSObject, MTKViewDelegate {
         }
 
         encoder.endEncoding()
+        if needsBackdropPass {
+            let renderedTexture = backdropTex
+            cmdBuf.addCompletedHandler { [weak self, weak view] completed in
+                DispatchQueue.main.async {
+                    guard let self = self, self.backdropTexture === renderedTexture else { return }
+                    if completed.status == .completed {
+                        self.backdropHasValidContent = true
+                        self.backdropRetryCount = 0
+                    } else {
+                        self.backdropDirty = true
+                        self.backdropHasValidContent = false
+                        if let view = view, view.isPaused, self.backdropRetryCount < 1 {
+                            self.backdropRetryCount += 1
+                            view.draw()
+                        }
+                    }
+                }
+            }
+        }
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        if needsBackdropPass {
+            backdropDirty = false
+            lastBackdropRenderTime = elapsed
+        }
     }
 }

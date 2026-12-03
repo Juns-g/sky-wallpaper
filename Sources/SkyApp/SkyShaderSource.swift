@@ -69,16 +69,28 @@ enum SkyShaderSource {
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
     }
 
-    static inline float fbm6(float2 p) {
+    static inline float fbm3(float2 p) {
         float v = 0.0;
         float amp = 0.5;
         float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 3; i++) {
             v += amp * valueNoise(p);
             p = rot * p * 2.07 + float2(17.1, 31.7);
             amp *= 0.48;
         }
-        return v;
+        return v * 1.11059;
+    }
+
+    static inline float fbm4(float2 p) {
+        float v = 0.0;
+        float amp = 0.5;
+        float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
+        for (int i = 0; i < 4; i++) {
+            v += amp * valueNoise(p);
+            p = rot * p * 2.07 + float2(17.1, 31.7);
+            amp *= 0.48;
+        }
+        return v * 1.04314;
     }
 
     struct SkyPalette {
@@ -233,13 +245,39 @@ enum SkyShaderSource {
         return smoothstep(0.16, 0.03, d) * ((h - 0.88) / 0.12);
     }
 
-    fragment float4 skyFragment(FullscreenOut in [[stage_in]],
-                                constant SkyUniforms &u [[buffer(0)]]) {
+    static inline float4 computeCloudOverlay(float2 uv, float2 normScale, float y, SkyPalette pal, constant SkyUniforms &u) {
+        float effectiveClouds = max(u.cloudStrength, u.weatherCloud * 0.85);
+        if (effectiveClouds <= 0.005) {
+            return float4(0.0);
+        }
+        float dayLit = smoothstep(-5.0, 10.0, u.sunElevation);
+        float nightCloudAllow = u.weatherCloud > 0.4 ? 0.14 : 0.0;
+        float cloudVis = max(dayLit, nightCloudAllow);
+        if (cloudVis <= 0.005) {
+            return float4(0.0);
+        }
+        float drift = u.time * 0.0045;
+        float2 baseUV = float2((uv.x - 0.5) * normScale.x * 2.4 + drift, uv.y * normScale.y * 5.4 + 0.4);
+        float2 warp = float2(fbm3(baseUV * 0.85 + float2(2.3, 1.1)), fbm3(baseUV * 0.85 + float2(7.4, 5.2)));
+        float cirrus = fbm4(baseUV + (warp - 0.5) * 1.15);
+        float fineStrands = fbm3(baseUV * 2.4 + (warp - 0.5) * 0.8);
+        float threshold = mix(0.52, 0.36, u.weatherCloud);
+        float wisp = smoothstep(threshold, threshold + 0.32, cirrus * 0.66 + fineStrands * 0.34);
+        float verticalMask = smoothstep(0.06, 0.26, y) * smoothstep(0.97, 0.50, y);
+        float cloudAlpha = wisp * verticalMask * mix(0.22, 0.34, u.weatherCloud) * cloudVis * effectiveClouds;
+
+        float3 dayCol = mix(pal.sunGlow, float3(0.96, 0.98, 1.0), smoothstep(4.0, 18.0, u.sunElevation));
+        float3 nightCol = float3(0.12, 0.17, 0.30);
+        float3 cloudCol = mix(nightCol, dayCol, dayLit);
+        return float4(cloudCol, cloudAlpha);
+    }
+
+    // Pass 1: Heavy atmospheric sky, sun, Milky Way & procedural clouds rendered into cached 10-bit backdrop
+    fragment float4 skyBackdropFragment(FullscreenOut in [[stage_in]],
+                                        constant SkyUniforms &u [[buffer(0)]]) {
         // Unified virtual UV across single or multi-display panorama
         float2 uv = u.uvRect.xy + in.uv * u.uvRect.zw;
         float aspect = max(0.25, u.virtualAspect);
-        float minDim = min(u.resolution.x, u.resolution.y);
-        float pxAA = 1.5 / max(1.0, minDim);
 
         // 1. Clean 5-band perceptual atmospheric gradient
         SkyPalette pal = paletteForElevation(u.sunElevation, u.cosmosStrength);
@@ -289,17 +327,40 @@ enum SkyShaderSource {
             float2 mwUV = (uv - float2(0.5, 0.56)) * normScale;
             float2 rotUV = float2(ca * mwUV.x - sa * mwUV.y, sa * mwUV.x + ca * mwUV.y);
             float band = exp(-pow(rotUV.y * 5.2, 2.0));
-            float dust = fbm6(rotUV * 7.5 + float2(u.lstRadians * 0.35, 1.7));
-            float fineDust = fbm6(rotUV * 18.0 + float2(4.2, -2.1));
+            float dust = fbm4(rotUV * 7.5 + float2(u.lstRadians * 0.35, 1.7));
+            float fineDust = fbm4(rotUV * 18.0 + float2(4.2, -2.1));
             float darkLane = 1.0 - 0.50 * exp(-pow((rotUV.y + (dust - 0.5) * 0.10) * 18.0, 2.0));
             float mwMask = band * smoothstep(0.32, 0.78, dust * 0.65 + fineDust * 0.35) * darkLane * smoothstep(0.10, 0.45, y) * nightFactor * min(u.starIntensity, 1.2) * (1.0 - u.weatherCloud * 0.7);
             col = screenAdd(col, float3(0.08, 0.13, 0.26) * mwMask * 0.42 * u.cosmosStrength);
         }
 
-        // 4. Optional crisp 4K Moon
+        // 4. High-altitude cirrus wisps (Cirrus style OR live weather clouds)
+        float4 cloudOverlay = computeCloudOverlay(uv, normScale, y, pal, u);
+        if (cloudOverlay.a > 0.0001) {
+            col = mix(col, cloudOverlay.rgb, cloudOverlay.a);
+        }
+
+        return float4(clamp(col, 0.0, 1.0), 1.0);
+    }
+
+    // Pass 2: Lightweight native-resolution composite (cached backdrop + crisp 4K moon + rain/snow + dithering)
+    fragment float4 skyCompositeFragment(FullscreenOut in [[stage_in]],
+                                         constant SkyUniforms &u [[buffer(0)]],
+                                         texture2d<float> backdropTex [[texture(0)]]) {
+        constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 texCoord = float2(in.uv.x, 1.0 - in.uv.y);
+        float3 col = backdropTex.sample(linearSampler, texCoord).rgb;
+
+        // 1. Optional crisp 4K Moon (native resolution, tiny pixel area; preserves cloud-over-moon occlusion)
         if (u.showMoon > 0.5) {
             float moonVis = smoothstep(1.0, 10.0, u.moonElevation) * smoothstep(-2.0, -10.0, u.sunElevation) * (1.0 - u.weatherCloud * 0.65);
             if (moonVis > 0.005) {
+                float2 uv = u.uvRect.xy + in.uv * u.uvRect.zw;
+                float aspect = max(0.25, u.virtualAspect);
+                float2 normScale = (aspect >= 1.0) ? float2(aspect, 1.0) : float2(1.0, 1.0 / aspect);
+                float minDim = min(u.resolution.x, u.resolution.y);
+                float pxAA = 1.5 / max(1.0, minDim);
+
                 float2 deltaMoon = (uv - u.moonScreenPos) * normScale;
                 float distMoon = length(deltaMoon);
                 float moonRadius = 0.0125;
@@ -318,42 +379,25 @@ enum SkyShaderSource {
                     float ndotl = dot(normal, lightDir);
                     float lit = smoothstep(-0.06, 0.14, ndotl);
 
-                    float mLarge = fbm6(p * 3.4 + float2(1.8, -2.3));
-                    float mFine = fbm6(p * 11.5 + float2(5.1, 2.9));
+                    float mLarge = fbm4(p * 3.4 + float2(1.8, -2.3));
+                    float mFine = fbm4(p * 11.5 + float2(5.1, 2.9));
                     float albedo = mix(0.72, 1.0, smoothstep(0.34, 0.68, mLarge * 0.72 + mFine * 0.28));
                     float limb = 0.84 + 0.16 * pow(z, 0.45);
                     float3 litSurface = float3(0.92, 0.94, 0.98) * albedo * limb * (0.45 + 0.55 * max(ndotl, 0.0));
                     float3 earthshine = col * 1.15;
-                    col = mix(col, mix(earthshine, litSurface, lit), moonMask * moonVis);
+                    float3 moonSurface = mix(earthshine, litSurface, lit);
+
+                    // Match original pass order: local clouds drift softly in front of the lunar disc
+                    float4 cloudOverlay = computeCloudOverlay(uv, normScale, clamp(uv.y, 0.0, 1.0), paletteForElevation(u.sunElevation, u.cosmosStrength), u);
+                    if (cloudOverlay.a > 0.0001) {
+                        moonSurface = mix(moonSurface, cloudOverlay.rgb, cloudOverlay.a);
+                    }
+                    col = mix(col, moonSurface, moonMask * moonVis);
                 }
             }
         }
 
-        // 5. High-altitude cirrus wisps (Cirrus style OR live weather clouds)
-        float effectiveClouds = max(u.cloudStrength, u.weatherCloud * 0.85);
-        if (effectiveClouds > 0.005) {
-            float dayLit = smoothstep(-5.0, 10.0, u.sunElevation);
-            float nightCloudAllow = u.weatherCloud > 0.4 ? 0.14 : 0.0;
-            float cloudVis = max(dayLit, nightCloudAllow);
-            if (cloudVis > 0.005) {
-                float drift = u.time * 0.0045;
-                float2 baseUV = float2((uv.x - 0.5) * normScale.x * 2.4 + drift, uv.y * normScale.y * 5.4 + 0.4);
-                float2 warp = float2(fbm6(baseUV * 0.85 + float2(2.3, 1.1)), fbm6(baseUV * 0.85 + float2(7.4, 5.2)));
-                float cirrus = fbm6(baseUV + (warp - 0.5) * 1.15);
-                float fineStrands = fbm6(baseUV * 2.4 + (warp - 0.5) * 0.8);
-                float threshold = mix(0.52, 0.36, u.weatherCloud);
-                float wisp = smoothstep(threshold, threshold + 0.32, cirrus * 0.66 + fineStrands * 0.34);
-                float verticalMask = smoothstep(0.06, 0.26, y) * smoothstep(0.97, 0.50, y);
-                float cloudAlpha = wisp * verticalMask * mix(0.22, 0.34, u.weatherCloud) * cloudVis * effectiveClouds;
-
-                float3 dayCol = mix(pal.sunGlow, float3(0.96, 0.98, 1.0), smoothstep(4.0, 18.0, u.sunElevation));
-                float3 nightCol = float3(0.12, 0.17, 0.30);
-                float3 cloudCol = mix(nightCol, dayCol, dayLit);
-                col = mix(col, cloudCol, cloudAlpha);
-            }
-        }
-
-        // 6. Optional live weather precipitation (screen-space aspect-corrected so density stays uniform across displays)
+        // 2. Optional live weather precipitation (screen-space aspect-corrected so density stays uniform across displays)
         if (u.rainIntensity > 0.01) {
             float screenAspect = u.resolution.x / max(1.0, u.resolution.y);
             float2 screenP = float2(in.uv.x * screenAspect, in.uv.y);
@@ -377,7 +421,7 @@ enum SkyShaderSource {
         float2 centered = in.uv - 0.5;
         col *= (1.0 - dot(centered, centered) * 0.02);
 
-        // Triangular-distribution dithering to completely eliminate gradient banding
+        // Full-resolution triangular dithering eliminates gradient banding even with half-res backdrop
         float dither = (hash21(in.position.xy) + hash21(in.position.xy + 19.37) - 1.0) / 255.0;
         col = clamp(col + dither, 0.0, 1.0);
 

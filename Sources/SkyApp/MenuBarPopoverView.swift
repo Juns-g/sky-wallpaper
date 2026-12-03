@@ -309,7 +309,7 @@ struct MenuBarPopoverView: View {
                     ) {
                         viewModel.setAmbientMotion(!viewModel.settings.ambientMotion)
                     }
-                    .help("插电时让卷云与星点缓慢流动；关闭可保持极低功耗")
+                    .help("插电时启用云层、星点与雨雪动态；关闭后即使雨雪天也保持极低功耗")
                 }
 
                 if viewModel.settings.showStars {

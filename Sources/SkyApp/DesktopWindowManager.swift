@@ -29,6 +29,7 @@ final class DesktopWindowManager {
     private var isScreenAsleep: Bool = false
 
     private var observers: [NSObjectProtocol] = []
+    private var windowObservers: [NSObjectProtocol] = []
 
     /// Called after windows were rebuilt because the connected screens changed.
     var onScreensChanged: (() -> Void)?
@@ -57,6 +58,9 @@ final class DesktopWindowManager {
         for obs in observers {
             NotificationCenter.default.removeObserver(obs)
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -106,6 +110,11 @@ final class DesktopWindowManager {
     }
 
     func rebuildWindows() {
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+
         for surface in surfaces {
             surface.mtkView.isPaused = true
             surface.window.orderOut(nil)
@@ -192,7 +201,7 @@ final class DesktopWindowManager {
                     self.handleOcclusionChange(for: win)
                 }
             }
-            observers.append(occObs)
+            windowObservers.append(occObs)
 
             if isActive {
                 window.orderBack(nil)
@@ -281,42 +290,37 @@ final class DesktopWindowManager {
     }
 
     private func shouldAnimateContinuously() -> Bool {
-        // Automatic battery protection: never burn continuous GPU frames on battery unless actively scrubbing/demoing
-        if PowerMonitor.isOnBattery { return false }
-        let hasPrecipitation = (weather?.rainIntensity ?? 0) > 0.05 || (weather?.snowIntensity ?? 0) > 0.05
-        return ambientMotion || hasPrecipitation
+        RenderPacingPolicy.evaluate(
+            isActive: isActive,
+            isScreenAsleep: isScreenAsleep,
+            isSurfaceVisible: true,
+            isOnBattery: PowerMonitor.isOnBattery,
+            ambientMotion: ambientMotion,
+            hasPrecipitation: hasPrecipitation,
+            isAnimatingFast: false
+        ).isContinuous
+    }
+
+    private var hasPrecipitation: Bool {
+        (weather?.rainIntensity ?? 0) > 0.05 || (weather?.snowIntensity ?? 0) > 0.05
     }
 
     private func updateFramePacing() {
-        guard isActive && !isScreenAsleep else {
-            for surface in surfaces {
-                surface.mtkView.isPaused = true
-            }
-            return
-        }
-
-        let continuous = shouldAnimateContinuously()
-        let hasPrecipitation = (weather?.rainIntensity ?? 0) > 0.05 || (weather?.snowIntensity ?? 0) > 0.05
+        let onBattery = PowerMonitor.isOnBattery
+        let precipitating = hasPrecipitation
 
         for surface in surfaces {
-            if !surface.isVisible {
-                surface.mtkView.isPaused = true
-                continue
-            }
-
-            if isAnimatingFast {
-                surface.mtkView.preferredFramesPerSecond = 60
-                surface.mtkView.isPaused = false
-            } else if hasPrecipitation && !PowerMonitor.isOnBattery {
-                surface.mtkView.preferredFramesPerSecond = 24
-                surface.mtkView.isPaused = false
-            } else if continuous {
-                surface.mtkView.preferredFramesPerSecond = 12
-                surface.mtkView.isPaused = false
-            } else {
-                // Ultra-low-power mode (~0.0% CPU): render on demand every 30s tick or interaction
-                surface.mtkView.isPaused = true
-            }
+            let decision = RenderPacingPolicy.evaluate(
+                isActive: isActive,
+                isScreenAsleep: isScreenAsleep,
+                isSurfaceVisible: surface.isVisible,
+                isOnBattery: onBattery,
+                ambientMotion: ambientMotion,
+                hasPrecipitation: precipitating,
+                isAnimatingFast: isAnimatingFast
+            )
+            surface.mtkView.preferredFramesPerSecond = decision.preferredFramesPerSecond
+            surface.mtkView.isPaused = decision.isPaused
         }
     }
 
